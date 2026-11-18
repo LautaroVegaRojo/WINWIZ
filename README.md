@@ -64,7 +64,7 @@ alguna opción, usá la forma con parámetros:
 | `-NoRegistry` | No registra la desinstalación en Configuración. |
 | `-DryRun` | Muestra qué haría, sin descargar ni modificar nada. |
 | `-Quiet` | Instalación silenciosa (sin mensajes ni apertura). |
-| `-Branch "main"` | Instala desde otra rama del repositorio. |
+| `-Branch "otra-rama"` | Instala desde otra rama del repositorio (por defecto, `main`). |
 
 ## Actualizaciones desde la app
 

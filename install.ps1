@@ -8,13 +8,13 @@
     administrador: todo queda en el perfil del usuario.
 
     Instalacion (pegar en PowerShell):
-        irm https://raw.githubusercontent.com/LautaroVegaRojo/WINWIZ/feature/frosted-glass/install.ps1 | iex
+        irm https://raw.githubusercontent.com/LautaroVegaRojo/WINWIZ/main/install.ps1 | iex
 
     Desinstalacion:
-        irm https://raw.githubusercontent.com/LautaroVegaRojo/WINWIZ/feature/frosted-glass/uninstall.ps1 | iex
+        irm https://raw.githubusercontent.com/LautaroVegaRojo/WINWIZ/main/uninstall.ps1 | iex
 #>
 param(
-    [string]$Branch = "feature/frosted-glass",
+    [string]$Branch = "main",
     [string]$InstallDir = "$env:LOCALAPPDATA\Programs\WINWIZ",
     [switch]$NoStartMenuShortcut,
     [switch]$NoDesktopShortcut,
