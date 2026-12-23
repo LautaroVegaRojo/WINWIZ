@@ -73,8 +73,13 @@ Al lado del engranaje de ajustes hay un botón con una **flecha circular**:
 - Al abrir WINWIZ se fija silenciosamente si hay una versión nueva en GitHub.
   Si la hay, **el ícono empieza a girar** y cambia al color de acento.
 - Clic en el ícono abre una confirmación con la versión instalada y la
-  nueva; al aceptar, se descarga y aplica el instalador, WINWIZ se cierra y
-  **vuelve a abrir solo** al terminar. Se conservan lámparas, grupos y ajustes.
+  nueva; al aceptar aparece una ventana con el progreso de la descarga y la
+  instalación. WINWIZ **se vuelve a abrir solo** al terminar. Si algo falla,
+  se muestra el error y la app sigue abierta para reintentar. Se conservan
+  lámparas, grupos y ajustes.
+- El instalador se prueba primero desde `main` y, si esa versión no soporta
+  el flujo actual, se usa la rama desde la que se instaló la app. Si ninguna
+  sirve, se muestra el error y WINWIZ sigue abierto.
 - Si apretás el botón cuando no hay una actualización detectada, fuerza una
   búsqueda manual y muestra el resultado en la barrita del panel.
 - En **Ajustes de apariencia → Actualizaciones** podés elegir el color y el

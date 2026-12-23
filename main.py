@@ -37,6 +37,7 @@ from PyQt6.QtWidgets import (
     QGraphicsScene,
     QGraphicsPixmapItem,
     QGraphicsBlurEffect,
+    QProgressBar,
 )
 from PyQt6.QtGui import (
     QAction,
@@ -73,6 +74,8 @@ from PyQt6.QtCore import (
 )
 from PyQt6.QtNetwork import (
     QAbstractSocket,
+    QLocalServer,
+    QLocalSocket,
     QNetworkInterface,
     QNetworkAccessManager,
     QNetworkRequest,
@@ -123,7 +126,14 @@ UPDATE_CHECK_URL = "https://api.github.com/repos/{repo}/commits/{branch}"
 UPDATE_INSTALLER_URL = (
     "https://raw.githubusercontent.com/{repo}/{branch}/install.ps1"
 )
+# Se prueba primero el instalador de `main` (para que las instalaciones viejas
+# dejen de depender de su rama original) y, si esa versión no entiende
+# `-FromUpdate`, se usa la rama de `install-info.txt`. Si ninguna sirve, se
+# informa el error en lugar de cerrar la app.
+UPDATE_INSTALLER_PREFERRED_BRANCH = "main"
 UPDATE_STATE_FILE = os.path.join(get_data_dir(), "update_state.json")
+UPDATE_STATUS_FILE = os.path.join(get_data_dir(), "update_status.json")
+UPDATE_TIMEOUT_MS = 180000
 
 
 def _install_info():
@@ -171,6 +181,121 @@ def set_update_baseline(commit):
             json.dump({"commit": commit}, f, indent=4)
     except OSError:
         pass
+
+
+def read_update_status():
+    """Lee el progreso que escribe `install.ps1` durante una actualización."""
+    try:
+        with open(UPDATE_STATUS_FILE, "r", encoding="utf-8-sig") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def write_update_status(state, step="", message=""):
+    """Escribe el estado de la actualización (tolerante a lecturas a medias)."""
+    data = {
+        "state": state,
+        "step": step,
+        "message": message,
+        "updated": time.strftime("%Y-%m-%dT%H:%M:%S"),
+    }
+    tmp = UPDATE_STATUS_FILE + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, UPDATE_STATUS_FILE)
+    except OSError:
+        pass
+
+
+def clear_update_status():
+    """Borra el archivo de progreso cuando la actualización ya se resolvió."""
+    try:
+        os.remove(UPDATE_STATUS_FILE)
+    except OSError:
+        pass
+
+
+def _ps_quote(value):
+    """Interpola un valor como cadena literal de PowerShell."""
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def build_update_command(installers, args, status_file):
+    """Comando que elige un instalador compatible y lo ejecuta con `-FromUpdate`."""
+    # El wrapper informa él mismo si falla la descarga: el instalador no
+    # llegó a correr y no puede escribir el archivo de estado.
+    urls = ", ".join(_ps_quote(url) for url in installers)
+    return (
+        "$ErrorActionPreference='Stop'; "
+        "$status = " + _ps_quote(status_file) + "; "
+        "function Write-Failure { param($m) "
+        "$o = @{state='error'; step='No se pudo actualizar WINWIZ'; "
+        "message=[string]$m; updated=(Get-Date -Format o)} | ConvertTo-Json -Compress; "
+        "try { [IO.File]::WriteAllText($status, $o, "
+        "(New-Object System.Text.UTF8Encoding($false))) } catch {} }; "
+        "try { "
+        "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; "
+        "$src = $null; "
+        "$urls = @(" + urls + "); "
+        "foreach ($u in $urls) { "
+        "try { $candidate = (irm $u -TimeoutSec 30); "
+        "if ($candidate -match 'FromUpdate') { $src = $candidate; break } "
+        "} catch {} "
+        "}; "
+        "if (-not $src) { throw 'El instalador publicado no soporta actualizaciones desde la app. Reinstala WINWIZ con el comando del README.' }; "
+        "& ([scriptblock]::Create($src)) " + " ".join(args) + "; "
+        "} catch { Write-Failure $_.Exception.Message; exit 1 }"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Instancia única: solo puede haber un WINWIZ por sesión. El instalador cierra
+# la versión vieja antes de abrir la nueva, así que un segundo arranque casi
+# siempre es un doble clic: en vez de abrir otra app, le avisa a la que ya
+# corre que muestre su ventana.
+# ---------------------------------------------------------------------------
+
+INSTANCE_LOCK_NAME = "WINWIZ.SingleInstance"
+_ERROR_ALREADY_EXISTS = 183
+
+
+def _notify_running_instance():
+    """Pide a la instancia viva que muestre su ventana. True si respondió."""
+    socket = QLocalSocket()
+    socket.connectToServer(INSTANCE_LOCK_NAME)
+    if not socket.waitForConnected(1000):
+        return False
+    try:
+        socket.write(b"show")
+        socket.waitForBytesWritten(1000)
+    finally:
+        socket.abort()
+    return True
+
+
+def _acquire_instance_lock():
+    """Reserva la instancia única y devuelve el canal que la atiende.
+
+    El mutex de Windows hace la reserva de forma atómica (dos arranques casi
+    simultáneos no pasan los dos como principales) y el canal local permite
+    el aviso entre instancias. Devuelve None si WINWIZ ya está corriendo.
+    """
+    if sys.platform == "win32":
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        handle = kernel32.CreateMutexW(None, False, INSTANCE_LOCK_NAME)
+        if handle and ctypes.get_last_error() == _ERROR_ALREADY_EXISTS:
+            return None
+    server = QLocalServer()
+    # Limpia un canal viejo que haya quedado de un arranque cortado.
+    QLocalServer.removeServer(INSTANCE_LOCK_NAME)
+    if not server.listen(INSTANCE_LOCK_NAME):
+        return None
+    return server
 
 
 # ---------------------------------------------------------------------------
@@ -712,6 +837,42 @@ class AppDialog(QDialog):
         apply_dark_title_bar(self)
         self.raise_()
         self.activateWindow()
+
+
+class UpdateProgressDialog(AppDialog):
+    """Muestra el paso actual mientras corre el instalador de WINWIZ."""
+
+    def __init__(self, parent=None, accent=None):
+        super().__init__(parent, accent=accent)
+        self.setWindowTitle("Actualizando WINWIZ")
+        self.setModal(True)
+        self.setFixedWidth(360)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 16, 18, 16)
+        root.setSpacing(12)
+
+        title = QLabel("Actualizando WINWIZ…")
+        title.setStyleSheet("font-size: 14px; font-weight: 600;")
+        root.addWidget(title)
+
+        self.step_label = QLabel("Preparando la actualización…")
+        self.step_label.setWordWrap(True)
+        root.addWidget(self.step_label)
+
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 0)  # barra indeterminada
+        self.progress.setTextVisible(False)
+        root.addWidget(self.progress)
+
+        note = QLabel("No cierres WINWIZ. La app se abrirá sola al terminar.")
+        note.setObjectName("hintLabel")
+        note.setWordWrap(True)
+        root.addWidget(note)
+
+    def set_step(self, text):
+        if text:
+            self.step_label.setText(text)
 
 
 def pick_color(parent, color, title):
@@ -4017,6 +4178,11 @@ class PopupWindow(QWidget):
         self._remote_commit = None
         self._update_available = False
         self._manual_check = False
+        self._update_poll_timer = QTimer(self)
+        self._update_poll_timer.setInterval(250)
+        self._update_poll_timer.timeout.connect(self._poll_update_status)
+        self._update_dialog = None
+        self._update_started = 0.0
 
         self.settings = load_settings()
         ModernToggle.apply_appearance(self.settings)
@@ -4076,6 +4242,7 @@ class PopupWindow(QWidget):
         self.setup_ui()
         self.load_content()
         QTimer.singleShot(1500, self.check_for_updates)
+        QTimer.singleShot(2500, self._check_pending_update_status)
 
     def start_hide_animation(self):
         self.animation.stop()
@@ -4179,6 +4346,7 @@ class PopupWindow(QWidget):
         request = QNetworkRequest(QUrl(url))
         request.setRawHeader(b"User-Agent", b"WINWIZ-UpdateCheck")
         request.setRawHeader(b"Accept", b"application/vnd.github+json")
+        request.setTransferTimeout(15000)
         self._update_reply = self._update_net.get(request)
 
     def _on_update_checked(self, reply):
@@ -4217,8 +4385,14 @@ class PopupWindow(QWidget):
                     self._show_update_message(
                         "Hay una versión nueva disponible.", timeout=5000
                     )
-            elif self._manual_check:
-                self._show_update_message("Ya tenés la última versión.", timeout=4000)
+            else:
+                # El remoto volvió al commit local: deja de avisar y deja de girar.
+                self._update_available = False
+                self.update_button.set_state("idle")
+                if self._manual_check:
+                    self._show_update_message(
+                        "Ya tenés la última versión.", timeout=4000
+                    )
         except (ValueError, UnicodeDecodeError) as error:
             _debug(f"Respuesta de actualización inválida: {error}")
         finally:
@@ -4254,7 +4428,8 @@ class PopupWindow(QWidget):
             return
         message = (
             "Se descargará e instalará la última versión desde GitHub. "
-            "WINWIZ se cerrará y volverá a abrir solo al terminar.\n\n"
+            "WINWIZ se actualizará en segundo plano y se volverá a abrir "
+            "solo al terminar.\n\n"
             f"Versión instalada: {self._local_commit[:7]}\n"
             f"Versión nueva: {self._remote_commit[:7]}"
         )
@@ -4262,10 +4437,85 @@ class PopupWindow(QWidget):
             return
         self._run_update()
 
+    def _check_pending_update_status(self):
+        """Informa el resultado de una actualización que terminó en otra sesión."""
+        if self._update_poll_timer.isActive():
+            return
+        status = read_update_status()
+        state = status.get("state")
+        if state not in ("done", "error", "running"):
+            return
+        if state == "done":
+            # La instancia anterior sondea cada 250 ms, mucho antes de este
+            # chequeo de arranque (2,5 s): ya leyó el resultado y se cerró.
+            clear_update_status()
+            return
+        if state == "running" and status.get("message") == str(os.getpid()):
+            # Somos la app que recién lanzó el instalador: él escribió nuestro
+            # PID y todavía falta el `done` que cierra la instancia anterior.
+            return
+        clear_update_status()
+        if state == "running":
+            text = (
+                "La actualización anterior no terminó. Probá de nuevo o "
+                "reinstalá WINWIZ con el comando del README."
+            )
+        else:
+            text = "No se pudo completar la última actualización.\n\n" + (
+                status.get("message") or status.get("step") or "Error desconocido."
+            )
+        show_warning(self, "Actualización de WINWIZ", text)
+
+    def _poll_update_status(self):
+        """Actualiza el diálogo con el paso que informa `install.ps1`."""
+        status = read_update_status()
+        state = status.get("state")
+        if state == "running":
+            if self._update_dialog is not None:
+                self._update_dialog.set_step(status.get("step") or "Trabajando…")
+            if (time.monotonic() - self._update_started) * 1000 > UPDATE_TIMEOUT_MS:
+                self._finish_update(
+                    "error",
+                    "Se agotó el tiempo de espera. Revisá tu conexión y volvé "
+                    "a intentar.",
+                )
+            return
+        if state == "done":
+            self._finish_update("done", status.get("message", ""))
+        elif state == "error":
+            self._finish_update(
+                "error",
+                status.get("message") or status.get("step") or "Error desconocido.",
+            )
+
+    def _finish_update(self, state, message=""):
+        """Cierra el progreso y deja la app en un estado coherente."""
+        self._update_poll_timer.stop()
+        dialog = self._update_dialog
+        self._update_dialog = None
+        if dialog is not None:
+            dialog.close()
+            dialog.deleteLater()
+        clear_update_status()
+        self.resume_auto_hide()
+        if state == "done":
+            QTimer.singleShot(300, QApplication.instance().quit)
+            return
+        self.update_button.set_state("available")
+        show_warning(
+            self, "No se pudo actualizar WINWIZ", message or "Error desconocido."
+        )
+
     def _run_update(self):
-        """Lanza el instalador y cierra la app para que pueda reemplazar los archivos."""
-        branch = self._update_branch
-        args = ["-Branch", branch]
+        """Lanza el instalador mostrando progreso; la app cierra al confirmarse."""
+        info = _install_info()
+        install_dir = info.get("install_dir") or os.path.join(
+            os.environ.get("LOCALAPPDATA", os.path.expanduser("~")),
+            "Programs",
+            "WINWIZ",
+        )
+        update_branch = self._update_branch or UPDATE_INSTALLER_PREFERRED_BRANCH
+        args = ["-FromUpdate", "-Branch", update_branch]
         startup = os.path.join(
             os.environ.get("APPDATA", ""),
             "Microsoft",
@@ -4277,14 +4527,27 @@ class PopupWindow(QWidget):
         )
         if os.path.exists(startup):
             args.append("-StartWithWindows")
-        installer = UPDATE_INSTALLER_URL.format(repo=UPDATE_REPO, branch=branch)
-        command = (
-            f"Wait-Process -Id {os.getpid()} -ErrorAction SilentlyContinue "
-            f"-Timeout 20; $ErrorActionPreference='Stop'; "
-            f"& ([scriptblock]::Create((irm '{installer}'))) {' '.join(args)}"
-        )
+        installer_branches = [UPDATE_INSTALLER_PREFERRED_BRANCH]
+        if update_branch not in installer_branches:
+            installer_branches.append(update_branch)
+        urls = [
+            UPDATE_INSTALLER_URL.format(repo=UPDATE_REPO, branch=branch)
+            for branch in installer_branches
+        ]
+
+        script = build_update_command(urls, args, UPDATE_STATUS_FILE)
+        env = os.environ.copy()
+        env["WINWIZ_UPDATE_STATUS"] = UPDATE_STATUS_FILE
+        env["WINWIZ_INSTALL_DIR"] = install_dir
+
+        write_update_status("running", "Descargando el instalador…")
         self.update_button.set_state("busy")
-        self._show_update_message("Descargando e instalando la actualización…")
+        self._update_started = time.monotonic()
+        self._update_dialog = UpdateProgressDialog(self, accent=current_accent(self))
+        self._update_dialog.set_step("Descargando el instalador…")
+        self._update_dialog.show()
+        self.pause_auto_hide()
+        self._update_poll_timer.start()
         self.wiz_manager.flush()
         try:
             flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(
@@ -4297,21 +4560,18 @@ class PopupWindow(QWidget):
                     "-ExecutionPolicy",
                     "Bypass",
                     "-Command",
-                    command,
+                    script,
                 ],
                 creationflags=flags,
                 close_fds=True,
+                env=env,
             )
         except OSError as error:
             _debug(f"No se pudo lanzar el instalador: {error}")
-            self.update_button.set_state("available")
-            show_warning(
-                self,
-                "Actualizar WINWIZ",
+            self._finish_update(
+                "error",
                 "No se pudo iniciar el instalador. Probá reinstalar manualmente.",
             )
-            return
-        QTimer.singleShot(300, QApplication.instance().quit)
 
     def enable_frosted_glass(self):
         """Elige el método de blur según los ajustes y arranca actualizaciones."""
@@ -5164,5 +5424,19 @@ class TrayAppQt:
 
 
 if __name__ == "__main__":
+    # Instancia única: si WINWIZ ya corre, este arranque solo le pide que
+    # muestre su ventana y termina sin crear otra instancia.
+    server = _acquire_instance_lock()
+    if server is None:
+        _notify_running_instance()
+        sys.exit(0)
     app = TrayAppQt()
+
+    def _on_duplicate_launch():
+        connection = server.nextPendingConnection()
+        if connection is not None:
+            connection.deleteLater()
+        app.show_window()
+
+    server.newConnection.connect(_on_duplicate_launch)
     sys.exit(app.run())
