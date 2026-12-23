@@ -15,6 +15,7 @@ tener que abrir la app oficial.
 - **Renombrar** lámparas y grupos con clic derecho, y **borrado** con confirmación.
 - Ventana flotante sin bordes, con vidrio esmerilado, que aparece al lado del cursor y se oculta sola al alejar el mouse (se pausa mientras hay un diálogo abierto, como el color picker).
 - Persistencia de lámparas y grupos entre sesiones.
+- **Actualización desde la app**: el botón de actualización (flecha circular), al lado del engranaje, revisa GitHub al iniciar, gira si hay una versión nueva y la instala con un clic.
 
 ## Requisitos
 
@@ -63,7 +64,44 @@ alguna opción, usá la forma con parámetros:
 | `-NoRegistry` | No registra la desinstalación en Configuración. |
 | `-DryRun` | Muestra qué haría, sin descargar ni modificar nada. |
 | `-Quiet` | Instalación silenciosa (sin mensajes ni apertura). |
-| `-Branch "main"` | Instala desde otra rama del repositorio. |
+| `-Branch "otra-rama"` | Instala desde otra rama del repositorio (por defecto, `main`). |
+
+## Actualizaciones desde la app
+
+Al lado del engranaje de ajustes hay un botón con una **flecha circular**:
+
+- Al abrir WINWIZ se fija silenciosamente si hay una versión nueva en GitHub.
+  Si la hay, **el ícono empieza a girar** y cambia al color de acento.
+- Clic en el ícono abre una confirmación con la versión instalada y la
+  nueva; al aceptar aparece una ventana con el progreso de la descarga y la
+  instalación. WINWIZ **se vuelve a abrir solo** al terminar. Si algo falla,
+  se muestra el error y la app sigue abierta para reintentar. Se conservan
+  lámparas, grupos y ajustes.
+- El instalador se prueba primero desde `main` y, si esa versión no soporta
+  el flujo actual, se usa la rama desde la que se instaló la app. Si ninguna
+  sirve, se muestra el error y WINWIZ sigue abierto.
+- Si apretás el botón cuando no hay una actualización detectada, fuerza una
+  búsqueda manual y muestra el resultado en la barrita del panel.
+- En **Ajustes de apariencia → Actualizaciones** podés elegir el color y el
+  tamaño del ícono en reposo (10-20 px, por defecto 11 px). El botón mantiene
+  el área de 28x28 del engranaje; cambia solo el dibujo. Cuando hay una
+  versión nueva, el ícono gira y usa el color de acento para que se distinga.
+
+Necesita conexión a Internet. La primera vez que corre una instalación antigua
+toma el commit actual como base, así que el aviso aparece recién cuando haya un
+commit nuevo en el branch instalado.
+
+## Barra de temperatura
+
+En **Ajustes de apariencia → Barra de temperatura** podés activar o desactivar
+(el valor por defecto es **activado**) el degradado del slider de temperatura:
+
+- La barra completa va de **cálido a la izquierda (2200 K, naranja)** a
+  **frío a la derecha (6500 K, azul)**, con un tono neutro en el medio.
+- Así se ve de antemano el color al que se va a llegar, sin tener que soltar
+  el tirador para comprobarlo.
+- Si lo desactivás, la barra vuelve al esquema de siempre: el color de acento
+  hasta el tirador y el color de apagado después.
 
 ## Desinstalar
 
@@ -81,6 +119,45 @@ Por defecto se conservan las lámparas y los ajustes. Para borrarlos también:
 ```powershell
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/LautaroVegaRojo/WINWIZ/main/uninstall.ps1))) -RemoveData
 ```
+
+## Volver a poner el icono en el inicio (Startup)
+
+Si por cualquier motivo desapareció el acceso de inicio (`WINWIZ.lnk` en la
+carpeta Startup), la forma más simple es reinstalar con `-StartWithWindows`:
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/LautaroVegaRojo/WINWIZ/main/install.ps1))) -StartWithWindows
+```
+
+El instalador siempre escribe el mismo archivo, así que **no crea duplicados**
+aunque el acceso ya exista. Eso sí: cerrá WINWIZ desde el icono de la bandeja
+antes de reinstalar (si está abierto, el instalador no continúa).
+
+Si preferís no reinstalar, abrí **PowerShell** y pegá esto para crear el acceso
+directamente:
+
+```powershell
+$installDir = Join-Path $env:LOCALAPPDATA "Programs\WINWIZ"
+$pythonw = Join-Path $installDir ".venv\Scripts\pythonw.exe"
+if (-not (Test-Path -LiteralPath $pythonw)) { $pythonw = Join-Path $installDir ".venv\Scripts\python.exe" }
+$mainPy = Join-Path $installDir "main.py"
+$icon = Join-Path $installDir "icon.ico"
+$lnk = Join-Path ([Environment]::GetFolderPath("Startup")) "WINWIZ.lnk"
+
+$shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($lnk)
+$shortcut.TargetPath = $pythonw
+$shortcut.Arguments = '"' + $mainPy + '"'
+$shortcut.WorkingDirectory = $installDir
+$shortcut.IconLocation = $icon
+$shortcut.Description = "WiZ Control - luces WiZ"
+$shortcut.Save()
+```
+
+En los dos casos queda un único acceso en
+`%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup` apuntando a la
+instalación actual. Para confirmar, cerrá sesión y volvé a entrar o revisá
+**Administrador de tareas → Inicio**. El desinstalador elimina este acceso, así
+que después de desinstalar hay que volver a agregarlo.
 
 ## Ejecutar desde el código
 

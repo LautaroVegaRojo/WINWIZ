@@ -6,6 +6,9 @@ import copy
 import ctypes
 import ipaddress
 import threading
+import math
+import re
+import subprocess
 from PyQt6.QtWidgets import (
     QApplication,
     QWidget,
@@ -34,6 +37,7 @@ from PyQt6.QtWidgets import (
     QGraphicsScene,
     QGraphicsPixmapItem,
     QGraphicsBlurEffect,
+    QProgressBar,
 )
 from PyQt6.QtGui import (
     QAction,
@@ -65,8 +69,18 @@ from PyQt6.QtCore import (
     QEasingCurve,
     QRectF,
     QEvent,
+    QUrl,
+    pyqtProperty,
 )
-from PyQt6.QtNetwork import QAbstractSocket, QNetworkInterface
+from PyQt6.QtNetwork import (
+    QAbstractSocket,
+    QLocalServer,
+    QLocalSocket,
+    QNetworkInterface,
+    QNetworkAccessManager,
+    QNetworkRequest,
+    QNetworkReply,
+)
 import time
 
 TEMP_MIN = 2200
@@ -103,6 +117,188 @@ def get_data_dir():
 
 
 # ---------------------------------------------------------------------------
+# Actualizaciones: la version instalada se identifica por el SHA del commit
+# del branch desde el que se instalo (escrito por install.ps1).
+# ---------------------------------------------------------------------------
+
+UPDATE_REPO = "LautaroVegaRojo/WINWIZ"
+UPDATE_CHECK_URL = "https://api.github.com/repos/{repo}/commits/{branch}"
+UPDATE_INSTALLER_URL = (
+    "https://raw.githubusercontent.com/{repo}/{branch}/install.ps1"
+)
+# Se prueba primero el instalador de `main` (para que las instalaciones viejas
+# dejen de depender de su rama original) y, si esa versión no entiende
+# `-FromUpdate`, se usa la rama de `install-info.txt`. Si ninguna sirve, se
+# informa el error en lugar de cerrar la app.
+UPDATE_INSTALLER_PREFERRED_BRANCH = "main"
+UPDATE_STATE_FILE = os.path.join(get_data_dir(), "update_state.json")
+UPDATE_STATUS_FILE = os.path.join(get_data_dir(), "update_status.json")
+UPDATE_TIMEOUT_MS = 180000
+
+
+def _install_info():
+    """Lee `install-info.txt` de la carpeta de la app (si viene del instalador)."""
+    folder = os.path.dirname(os.path.abspath(__file__))
+    values = {}
+    try:
+        # utf-8-sig tolera el BOM que escribian versiones anteriores del
+        # instalador; si no, la clave "branch" se leia como "\\ufeffbranch".
+        with open(
+            os.path.join(folder, "install-info.txt"), "r", encoding="utf-8-sig"
+        ) as f:
+            for line in f:
+                if "=" in line:
+                    key, value = line.split("=", 1)
+                    values[key.strip()] = value.strip()
+    except OSError:
+        pass
+    return values
+
+
+def get_update_branch():
+    """Branch usado para chequear y descargar el instalador."""
+    branch = _install_info().get("branch", "main")
+    return re.sub(r"[^A-Za-z0-9._/-]", "", branch) or "main"
+
+
+def get_local_commit():
+    """Commit instalado: primero install-info.txt, luego el estado local."""
+    commit = _install_info().get("commit", "")
+    if commit:
+        return commit
+    try:
+        with open(UPDATE_STATE_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data.get("commit", "") if isinstance(data, dict) else ""
+    except (OSError, ValueError):
+        return ""
+
+
+def set_update_baseline(commit):
+    """Guarda el primer commit visto como base (instalaciones sin `commit=`)."""
+    try:
+        with open(UPDATE_STATE_FILE, "w", encoding="utf-8") as f:
+            json.dump({"commit": commit}, f, indent=4)
+    except OSError:
+        pass
+
+
+def read_update_status():
+    """Lee el progreso que escribe `install.ps1` durante una actualización."""
+    try:
+        with open(UPDATE_STATUS_FILE, "r", encoding="utf-8-sig") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def write_update_status(state, step="", message=""):
+    """Escribe el estado de la actualización (tolerante a lecturas a medias)."""
+    data = {
+        "state": state,
+        "step": step,
+        "message": message,
+        "updated": time.strftime("%Y-%m-%dT%H:%M:%S"),
+    }
+    tmp = UPDATE_STATUS_FILE + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, UPDATE_STATUS_FILE)
+    except OSError:
+        pass
+
+
+def clear_update_status():
+    """Borra el archivo de progreso cuando la actualización ya se resolvió."""
+    try:
+        os.remove(UPDATE_STATUS_FILE)
+    except OSError:
+        pass
+
+
+def _ps_quote(value):
+    """Interpola un valor como cadena literal de PowerShell."""
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def build_update_command(installers, args, status_file):
+    """Comando que elige un instalador compatible y lo ejecuta con `-FromUpdate`."""
+    # El wrapper informa él mismo si falla la descarga: el instalador no
+    # llegó a correr y no puede escribir el archivo de estado.
+    urls = ", ".join(_ps_quote(url) for url in installers)
+    return (
+        "$ErrorActionPreference='Stop'; "
+        "$status = " + _ps_quote(status_file) + "; "
+        "function Write-Failure { param($m) "
+        "$o = @{state='error'; step='No se pudo actualizar WINWIZ'; "
+        "message=[string]$m; updated=(Get-Date -Format o)} | ConvertTo-Json -Compress; "
+        "try { [IO.File]::WriteAllText($status, $o, "
+        "(New-Object System.Text.UTF8Encoding($false))) } catch {} }; "
+        "try { "
+        "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; "
+        "$src = $null; "
+        "$urls = @(" + urls + "); "
+        "foreach ($u in $urls) { "
+        "try { $candidate = (irm $u -TimeoutSec 30); "
+        "if ($candidate -match 'FromUpdate') { $src = $candidate; break } "
+        "} catch {} "
+        "}; "
+        "if (-not $src) { throw 'El instalador publicado no soporta actualizaciones desde la app. Reinstala WINWIZ con el comando del README.' }; "
+        "& ([scriptblock]::Create($src)) " + " ".join(args) + "; "
+        "} catch { Write-Failure $_.Exception.Message; exit 1 }"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Instancia única: solo puede haber un WINWIZ por sesión. El instalador cierra
+# la versión vieja antes de abrir la nueva, así que un segundo arranque casi
+# siempre es un doble clic: en vez de abrir otra app, le avisa a la que ya
+# corre que muestre su ventana.
+# ---------------------------------------------------------------------------
+
+INSTANCE_LOCK_NAME = "WINWIZ.SingleInstance"
+_ERROR_ALREADY_EXISTS = 183
+
+
+def _notify_running_instance():
+    """Pide a la instancia viva que muestre su ventana. True si respondió."""
+    socket = QLocalSocket()
+    socket.connectToServer(INSTANCE_LOCK_NAME)
+    if not socket.waitForConnected(1000):
+        return False
+    try:
+        socket.write(b"show")
+        socket.waitForBytesWritten(1000)
+    finally:
+        socket.abort()
+    return True
+
+
+def _acquire_instance_lock():
+    """Reserva la instancia única y devuelve el canal que la atiende.
+
+    El mutex de Windows hace la reserva de forma atómica (dos arranques casi
+    simultáneos no pasan los dos como principales) y el canal local permite
+    el aviso entre instancias. Devuelve None si WINWIZ ya está corriendo.
+    """
+    if sys.platform == "win32":
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        handle = kernel32.CreateMutexW(None, False, INSTANCE_LOCK_NAME)
+        if handle and ctypes.get_last_error() == _ERROR_ALREADY_EXISTS:
+            return None
+    server = QLocalServer()
+    # Limpia un canal viejo que haya quedado de un arranque cortado.
+    QLocalServer.removeServer(INSTANCE_LOCK_NAME)
+    if not server.listen(INSTANCE_LOCK_NAME):
+        return None
+    return server
+
+
+# ---------------------------------------------------------------------------
 # Ajustes de apariencia (settings.json, junto a lamps_data.json)
 # ---------------------------------------------------------------------------
 
@@ -127,7 +323,21 @@ DEFAULT_SETTINGS = {
         "off": "#5c5c5c",  # botón apagado
         "knob": "#ffffff",  # perilla
     },
+    "update": {
+        # Color del ícono en reposo. Con versión nueva se usa el acento.
+        "color": "#d0d0d0",
+        # Tamaño del dibujo en px (el botón sigue midiendo 28x28 como el engranaje).
+        "size": 11,
+    },
+    "temperature": {
+        # Degradado frío/caliente en la barra del slider de temperatura.
+        "gradient": True,
+    },
 }
+
+UPDATE_ICON_SIZE_MIN = 10
+UPDATE_ICON_SIZE_MAX = 20
+
 
 # Rango compartido por sliders y switches. El grosor llega hasta 28 px para
 # que la barra del slider pueda igualar o superar el grosor de la barra del
@@ -236,6 +446,29 @@ def load_settings():
     # El botón de encendido comparte el color de acento de los sliders: una
     # sola opción controla las dos cosas.
     settings["toggle"]["on"] = settings["sliders"]["accent"]
+
+    update = stored.get("update")
+    if isinstance(update, dict):
+        settings["update"]["color"] = _valid_color_setting(
+            update.get("color"), DEFAULT_SETTINGS["update"]["color"]
+        )
+        settings["update"]["size"] = int(
+            _clamp_setting(
+                update.get("size"),
+                UPDATE_ICON_SIZE_MIN,
+                UPDATE_ICON_SIZE_MAX,
+                DEFAULT_SETTINGS["update"]["size"],
+            )
+        )
+
+    temperature = stored.get("temperature")
+    if isinstance(temperature, dict):
+        gradient = temperature.get(
+            "gradient", DEFAULT_SETTINGS["temperature"]["gradient"]
+        )
+        settings["temperature"]["gradient"] = (
+            gradient if isinstance(gradient, bool) else True
+        )
     return settings
 
 
@@ -604,6 +837,42 @@ class AppDialog(QDialog):
         apply_dark_title_bar(self)
         self.raise_()
         self.activateWindow()
+
+
+class UpdateProgressDialog(AppDialog):
+    """Muestra el paso actual mientras corre el instalador de WINWIZ."""
+
+    def __init__(self, parent=None, accent=None):
+        super().__init__(parent, accent=accent)
+        self.setWindowTitle("Actualizando WINWIZ")
+        self.setModal(True)
+        self.setFixedWidth(360)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 16, 18, 16)
+        root.setSpacing(12)
+
+        title = QLabel("Actualizando WINWIZ…")
+        title.setStyleSheet("font-size: 14px; font-weight: 600;")
+        root.addWidget(title)
+
+        self.step_label = QLabel("Preparando la actualización…")
+        self.step_label.setWordWrap(True)
+        root.addWidget(self.step_label)
+
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 0)  # barra indeterminada
+        self.progress.setTextVisible(False)
+        root.addWidget(self.progress)
+
+        note = QLabel("No cierres WINWIZ. La app se abrirá sola al terminar.")
+        note.setObjectName("hintLabel")
+        note.setWordWrap(True)
+        root.addWidget(note)
+
+    def set_step(self, text):
+        if text:
+            self.step_label.setText(text)
 
 
 def pick_color(parent, color, title):
@@ -1403,6 +1672,15 @@ class ImprovedSlider(QSlider):
         (1.0, "#ff0000"),
     )
 
+    # La barra de temperatura va de cálido (izquierda, 2200K) a frío
+    # (derecha, 6500K), igual que el ícono del termómetro. El blanco suave
+    # del medio hace la transición natural, como en los selectores de iOS.
+    TEMP_GRADIENT_STOPS = (
+        (0.0, "#FF8A4C"),
+        (0.5, "#F2EFEA"),
+        (1.0, "#4FA8FF"),
+    )
+
     def __init__(self, orientation, parent=None):
         super().__init__(orientation, parent)
         # El fondo se dibuja a mano sobre el vidrio del popup: sin esto Qt
@@ -1419,6 +1697,7 @@ class ImprovedSlider(QSlider):
         self._off_color = QColor(DEFAULT_SETTINGS["toggle"]["off"])
         self._handle_color = QColor(DEFAULT_SETTINGS["toggle"]["knob"])
         self._gradient = False
+        self._temperature_gradient = False
         self._bar_height = control_bar_height(self._thickness, self._handle)
         self.setMinimumHeight(self._bar_height + 4)
 
@@ -1433,15 +1712,16 @@ class ImprovedSlider(QSlider):
 
     # -- apariencia --------------------------------------------------------
 
-    def apply_appearance(self, settings, gradient=False):
+    def apply_appearance(self, settings, gradient=False, temperature=False):
         """Aplica los ajustes unificados de controles.
 
         El acento, el color de apagado y el de la perilla se comparten con el
         switch; el grosor y el tamaño del tirador también. Así un solo juego de
         controles modifica sliders y botones a la vez.
 
-        ``gradient=True`` se usa para el slider de matiz (degradé arcoíris y
-        sin relleno)."""
+        ``gradient=True`` se usa para el slider de matiz (degradé arcoíris).
+        ``temperature=True`` pinta la barra completa con el degradado
+        cálido/frío, para ver el color al que se va a llegar antes de soltar."""
         sliders = settings["sliders"]
         defaults = DEFAULT_SETTINGS["sliders"]
         toggle = settings.get("toggle", DEFAULT_SETTINGS["toggle"])
@@ -1468,6 +1748,7 @@ class ImprovedSlider(QSlider):
             _valid_color_setting(toggle.get("knob"), toggle_defaults["knob"])
         )
         self._gradient = bool(gradient)
+        self._temperature_gradient = bool(temperature)
         self._bar_height = control_bar_height(self._thickness, self._handle)
         self.setMinimumHeight(self._bar_height + 4)
         self.update()
@@ -1523,9 +1804,14 @@ class ImprovedSlider(QSlider):
         position = self._slider_position()
         center_x = self._handle_padding() + self._handle / 2 + position
 
-        if self._gradient:
+        if self._gradient or self._temperature_gradient:
+            # El matiz y la temperatura muestran toda la barra con su
+            # degradado: así se ve el color final antes de parar el tirador.
+            stops = (
+                self.COLOR_STOPS if self._gradient else self.TEMP_GRADIENT_STOPS
+            )
             gradient = QLinearGradient(groove.left(), 0, groove.right(), 0)
-            for stop, color in self.COLOR_STOPS:
+            for stop, color in stops:
                 gradient.setColorAt(stop, QColor(color))
             painter.setBrush(QBrush(gradient))
             painter.drawRoundedRect(groove, radius, radius)
@@ -1990,6 +2276,231 @@ class FolderIcon(QWidget):
         )
 
 
+class SliderIcon(QWidget):
+    """Iconos dibujados para los sliders de brillo, temperatura y color.
+
+    Reemplazan a los glifos unicode: un sol, un termómetro frío/caliente y
+    un punto relleno con el color actual.
+    """
+
+    def __init__(self, kind, parent=None, size=16):
+        super().__init__(parent)
+        self.kind = kind
+        self.setFixedSize(size, size)
+        self._value = 100 if kind == "brightness" else 50
+        self._color = QColor("#ffffff")
+        tooltips = {
+            "brightness": "Brillo",
+            "temperature": "Temperatura: fría (azul) ↔ cálida (naranja)",
+            "color": "Color",
+        }
+        self.setToolTip(tooltips.get(kind, ""))
+
+    def set_value(self, value):
+        value = min(100, max(0, int(value)))
+        if value == self._value:
+            return
+        self._value = value
+        self.update()
+
+    def set_color(self, color):
+        color = QColor(color)
+        if color.name() == self._color.name():
+            return
+        self._color = color
+        self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        w, h = self.width(), self.height()
+        cx, cy = w / 2.0, h / 2.0
+        if self.kind == "brightness":
+            self._paint_brightness(painter, cx, cy, w)
+        elif self.kind == "temperature":
+            self._paint_temperature(painter, cx, cy, w, h)
+        else:
+            self._paint_color(painter, cx, cy, w, h)
+
+    def _paint_brightness(self, painter, cx, cy, w):
+        # Sol de línea (sun.max): círculo hueco y ocho rayos cortos.
+        color = QColor("#D8D8D8")
+        color.setAlphaF(0.7 + 0.3 * (self._value / 100.0))
+        painter.setPen(
+            QPen(color, max(1.0, w * 0.07), Qt.PenStyle.SolidLine,
+                 Qt.PenCapStyle.RoundCap)
+        )
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+
+        radius = w * 0.13
+        painter.drawEllipse(QPointF(cx, cy), radius, radius)
+
+        inner, outer = w * 0.22, w * 0.34
+        for index in range(8):
+            angle = index * math.pi / 4.0
+            dx, dy = math.cos(angle), math.sin(angle)
+            painter.drawLine(
+                QPointF(cx + dx * inner, cy + dy * inner),
+                QPointF(cx + dx * outer, cy + dy * outer),
+            )
+
+    def _paint_temperature(self, painter, cx, cy, w, h):
+        # Termómetro mínimo: una sola forma rellena, sin contorno interior.
+        t = self._value / 100.0
+        warm, cold = QColor("#FF8A4C"), QColor("#4FA8FF")
+        liquid = QColor(
+            round(warm.red() + (cold.red() - warm.red()) * t),
+            round(warm.green() + (cold.green() - warm.green()) * t),
+            round(warm.blue() + (cold.blue() - warm.blue()) * t),
+        )
+
+        tube = QRectF(cx - w * 0.095, h * 0.20, w * 0.19, h * 0.44)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(liquid)
+        painter.drawRoundedRect(tube, w * 0.095, w * 0.095)
+        painter.drawEllipse(QPointF(cx, h * 0.78), w * 0.16, w * 0.16)
+
+    def _paint_color(self, painter, cx, cy, w, h):
+        # Punto de color simple: reconocible al instante como "color" en
+        # iOS/Android, sin formas decorativas que distraigan.
+        radius = w * 0.30
+        painter.setPen(QPen(QColor("#E0E0E0"), 0.9))
+        painter.setBrush(self._color)
+        painter.drawEllipse(QPointF(cx, cy), radius, radius)
+
+
+class UpdateIconButton(HoverButton):
+    """Botón de actualización: círculo perfecto con una flecha, giratorio."""
+
+    def __init__(self, parent=None):
+        super().__init__("", parent, radius=6)
+        self.setFixedSize(28, 28)
+        self.setObjectName("updateButton")
+        self.setToolTip("Buscar actualizaciones")
+        self._angle = 0.0
+        self._state = "idle"
+        self._idle_color = QColor(DEFAULT_SETTINGS["update"]["color"])
+        self._icon_size = DEFAULT_SETTINGS["update"]["size"]
+        self._animation = QPropertyAnimation(self, b"angle")
+        self._animation.setDuration(1400)
+        self._animation.setStartValue(0.0)
+        self._animation.setEndValue(360.0)
+        self._animation.setLoopCount(-1)
+
+    def get_angle(self):
+        return self._angle
+
+    def set_angle(self, value):
+        self._angle = float(value)
+        self.update()
+
+    angle = pyqtProperty(float, get_angle, set_angle)
+
+    def is_busy(self):
+        return self._state == "busy"
+
+    def set_color(self, color):
+        """Color del ícono cuando no hay una actualización disponible."""
+        self._idle_color = QColor(color)
+        self.update()
+
+    def set_size(self, size):
+        """Tamaño del dibujo; el botón mantiene el área del engranaje."""
+        size = min(UPDATE_ICON_SIZE_MAX, max(UPDATE_ICON_SIZE_MIN, int(size)))
+        if size == self._icon_size:
+            return
+        self._icon_size = size
+        self.update()
+
+    def set_state(self, state):
+        self._state = state
+        tooltips = {
+            "idle": "Buscar actualizaciones",
+            "available": "Hay una versión nueva. Clic para actualizar WINWIZ.",
+            "busy": "Instalando la actualización…",
+        }
+        self.setToolTip(tooltips.get(state, tooltips["idle"]))
+        if state in ("available", "busy"):
+            if self._animation.state() != QPropertyAnimation.State.Running:
+                self._animation.start()
+        else:
+            self._animation.stop()
+            self._angle = 0.0
+        self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        if self._progress > 0.001:
+            hover = QColor(self._hover_color)
+            hover.setAlpha(round(hover.alpha() * self._progress))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(hover)
+            painter.drawRoundedRect(QRectF(self.rect()), self._radius, self._radius)
+
+        color = (
+            current_accent(self)
+            if self._state in ("available", "busy")
+            else QColor("#FFFFFF" if self._progress > 0.001 else self._idle_color)
+        )
+        # El dibujo original mide 16 px; el resto de medidas escalan juntas
+        # para que la flecha no se deforme al cambiar el tamaño.
+        scale = self._icon_size / 16.0
+        pen = QPen(
+            color,
+            max(1.2, 1.8 * scale),
+            Qt.PenStyle.SolidLine,
+            Qt.PenCapStyle.RoundCap,
+        )
+
+        painter.save()
+        painter.translate(self.width() / 2.0, self.height() / 2.0)
+        painter.rotate(self._angle)
+
+        # Arco con un hueco arriba bien visible: así se distingue dónde
+        # empieza y dónde termina la flecha. Se dibuja con drawArc (sin
+        # QPainterPath) para evitar líneas rectas sobrantes, y está centrado
+        # en el widget para que el giro no se desplace.
+        radius = 6.5 * scale
+        # Qt mide ángulos desde las 3 en sentido antihorario y con el eje Y
+        # hacia abajo, al revés que math.cos/sin. Para que el arco vaya desde
+        # 310° hasta 230° (en ángulos math) hay que usar:
+        #   start_Qt = -310 = 50, span_Qt = -280.
+        start_math = 310
+        end_math = 230
+        start_qt = (-start_math) % 360  # 50
+        # El arco debe cubrir 280° en sentido antihorario-Qt (math creciente):
+        # de 310° a 230° pasando por 0/90/180. Eso es start_math + 280.
+        span_math = (end_math - start_math) % 360  # 280
+        span_qt = -span_math  # -280
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawArc(
+            QRectF(-radius, -radius, radius * 2, radius * 2),
+            int(start_qt * 16),
+            int(span_qt * 16),
+        )
+
+        # Punta triangular completamente adelante del extremo del arco, para
+        # que quede claro que está en la punta y no en medio de la línea.
+        end = math.radians(end_math)
+        cx, cy = math.cos(end), math.sin(end)
+        tx, ty = -cy, cx  # tangente en sentido horario
+        px, py = cx * radius, cy * radius
+        tip = QPointF(px + tx * 4.0 * scale, py + ty * 4.0 * scale)
+        base_x, base_y = px + tx * 1.2 * scale, py + ty * 1.2 * scale
+        head_half = 1.8 * scale
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(color)
+        head = QPainterPath()
+        head.moveTo(tip)
+        head.lineTo(QPointF(base_x + cx * head_half, base_y + cy * head_half))
+        head.lineTo(QPointF(base_x - cx * head_half, base_y - cy * head_half))
+        head.closeSubpath()
+        painter.drawPath(head)
+        painter.restore()
+
+
 class LampControl(QWidget):
     delete_requested = pyqtSignal(str)  # emite el mac de la lámpara a borrar
 
@@ -2141,10 +2652,8 @@ class LampControl(QWidget):
         brightness_layout = QHBoxLayout()
         brightness_layout.setSpacing(8)
 
-        bright_label = QLabel("☀")
-        bright_label.setFixedWidth(16)
-        bright_label.setStyleSheet("font-size: 12px; color: #E0E0E0;")
-        brightness_layout.addWidget(bright_label)
+        self.brightness_icon = SliderIcon("brightness", self)
+        brightness_layout.addWidget(self.brightness_icon)
 
         self.brightness_slider = ImprovedSlider(Qt.Orientation.Horizontal)
         self.brightness_slider.setRange(10, 100)
@@ -2164,12 +2673,11 @@ class LampControl(QWidget):
         temp_layout = QHBoxLayout()
         temp_layout.setSpacing(8)
 
-        temp_label = QLabel("◐")
-        temp_label.setFixedWidth(16)
-        temp_label.setStyleSheet("font-size: 12px; color: #E0E0E0;")
-        temp_layout.addWidget(temp_label)
+        self.temp_icon = SliderIcon("temperature", self)
+        temp_layout.addWidget(self.temp_icon)
 
         self.temp_slider = ImprovedSlider(Qt.Orientation.Horizontal)
+        self.temp_slider.setObjectName("tempSlider")
         self.temp_slider.setRange(0, 100)
         self.temp_slider.set_value_silently(self.kelvin_to_slider(self.current_temp))
         self.temp_slider.valueChangedDelayed.connect(self.send_temp_command)
@@ -2187,10 +2695,9 @@ class LampControl(QWidget):
         color_layout = QHBoxLayout()
         color_layout.setSpacing(8)
 
-        color_label = QLabel("●")
-        color_label.setFixedWidth(16)
-        color_label.setStyleSheet("font-size: 12px; color: #E0E0E0;")
-        color_layout.addWidget(color_label)
+        self.color_icon = SliderIcon("color", self)
+        self.color_icon.set_color(self.current_color)
+        color_layout.addWidget(self.color_icon)
 
         self.color_slider = ImprovedSlider(Qt.Orientation.Horizontal)
         self.color_slider.setRange(0, 359)
@@ -2217,6 +2724,7 @@ class LampControl(QWidget):
 
     def update_color_preview(self):
         color = self.current_color
+        self.color_icon.set_color(color)
         self.color_preview.setStyleSheet(
             f"""
             QLabel {{
@@ -2236,16 +2744,19 @@ class LampControl(QWidget):
     def update_brightness_label(self, value):
         """Actualiza solo el label sin enviar comando"""
         self.brightness_value.setText(f"{value}%")
+        self.brightness_icon.set_value(value)
 
     def update_temp_label(self, slider_val):
         """Actualiza solo el label sin enviar comando"""
         kelvin = self.slider_to_kelvin(slider_val)
         self.temp_value.setText(f"{kelvin}K")
+        self.temp_icon.set_value(slider_val)
 
     def update_color_preview_only(self, hue):
         """Actualiza solo el preview sin enviar comando"""
         self.current_hue = hue
         color = QColor.fromHsv(hue, 255, 255)
+        self.color_icon.set_color(color)
         self.color_preview.setStyleSheet(
             f"""
             QLabel {{
@@ -2474,10 +2985,8 @@ class GroupControl(QWidget):
         brightness_layout = QHBoxLayout()
         brightness_layout.setSpacing(8)
 
-        bright_label = QLabel("☀")
-        bright_label.setFixedWidth(16)
-        bright_label.setStyleSheet("font-size: 12px; color: #E0E0E0;")
-        brightness_layout.addWidget(bright_label)
+        self.brightness_icon = SliderIcon("brightness", self)
+        brightness_layout.addWidget(self.brightness_icon)
 
         self.brightness_slider = ImprovedSlider(Qt.Orientation.Horizontal)
         self.brightness_slider.setRange(10, 100)
@@ -2497,12 +3006,11 @@ class GroupControl(QWidget):
         temp_layout = QHBoxLayout()
         temp_layout.setSpacing(8)
 
-        temp_label = QLabel("◐")
-        temp_label.setFixedWidth(16)
-        temp_label.setStyleSheet("font-size: 12px; color: #E0E0E0;")
-        temp_layout.addWidget(temp_label)
+        self.temp_icon = SliderIcon("temperature", self)
+        temp_layout.addWidget(self.temp_icon)
 
         self.temp_slider = ImprovedSlider(Qt.Orientation.Horizontal)
+        self.temp_slider.setObjectName("tempSlider")
         self.temp_slider.setRange(0, 100)
         self.temp_slider.set_value_silently(self.kelvin_to_slider(self.current_temp))
         self.temp_slider.valueChangedDelayed.connect(self.send_temp_command)
@@ -2520,10 +3028,9 @@ class GroupControl(QWidget):
         color_layout = QHBoxLayout()
         color_layout.setSpacing(8)
 
-        color_label = QLabel("●")
-        color_label.setFixedWidth(16)
-        color_label.setStyleSheet("font-size: 12px; color: #E0E0E0;")
-        color_layout.addWidget(color_label)
+        self.color_icon = SliderIcon("color", self)
+        self.color_icon.set_color(self.current_color)
+        color_layout.addWidget(self.color_icon)
 
         self.color_slider = ImprovedSlider(Qt.Orientation.Horizontal)
         self.color_slider.setRange(0, 359)
@@ -2569,15 +3076,18 @@ class GroupControl(QWidget):
     def update_brightness_label(self, value):
         """Actualiza solo el label sin enviar comando"""
         self.brightness_value.setText(f"{value}%")
+        self.brightness_icon.set_value(value)
 
     def update_temp_label(self, slider_val):
         """Actualiza solo el label sin enviar comando"""
         kelvin = self.slider_to_kelvin(slider_val)
         self.temp_value.setText(f"{kelvin}K")
+        self.temp_icon.set_value(slider_val)
 
     def update_color_preview_only(self, hue):
         """Actualiza solo el preview sin enviar comando"""
         color = QColor.fromHsv(hue, 255, 255)
+        self.color_icon.set_color(color)
         self.color_preview.setStyleSheet(
             f"""
             QLabel {{
@@ -2590,6 +3100,7 @@ class GroupControl(QWidget):
 
     def update_color_preview(self):
         color = self.current_color
+        self.color_icon.set_color(color)
         self.color_preview.setStyleSheet(
             f"""
             QLabel {{
@@ -3056,6 +3567,7 @@ class SettingsDialog(AppDialog):
         self._original = copy.deepcopy(settings)
         self._tint_color = QColor(settings["glass"]["tint"])
         self._accent_color = QColor(settings["sliders"]["accent"])
+        self._update_icon_color = QColor(settings["update"]["color"])
 
         # Aplicar la vista previa en cada píxel del arrastre re-estiliza el
         # popup y hasta recaptura la pantalla. Con 70 ms de retraso se siente
@@ -3264,6 +3776,86 @@ class SettingsDialog(AppDialog):
 
         root.addWidget(controls_group)
 
+        # --- Temperatura ---------------------------------------------------
+        temperature_group = QGroupBox("Barra de temperatura")
+        temperature_grid = QGridLayout(temperature_group)
+        temperature_grid.setContentsMargins(12, 18, 12, 12)
+        temperature_grid.setHorizontalSpacing(10)
+        temperature_grid.setVerticalSpacing(8)
+        temperature_grid.setColumnStretch(1, 1)
+
+        self.temp_gradient_check = QCheckBox(
+            "Mostrar degradado frío/caliente en la barra"
+        )
+        self.temp_gradient_check.setChecked(
+            settings["temperature"]["gradient"]
+        )
+        self.temp_gradient_check.setToolTip(
+            "La barra completa va de cálido (izquierda) a frío (derecha)"
+        )
+        temperature_grid.addWidget(self.temp_gradient_check, 0, 0, 1, 3)
+
+        self.temp_preview = ImprovedSlider(Qt.Orientation.Horizontal)
+        self.temp_preview.setObjectName("tempPreviewSlider")
+        self.temp_preview.setRange(0, 100)
+        self.temp_preview.setValue(25)
+        temperature_grid.addWidget(QLabel("Vista previa:"), 1, 0)
+        temperature_grid.addWidget(self.temp_preview, 1, 1, 1, 2)
+
+        temperature_hint = QLabel(
+            "Con el degradado activo, la izquierda es cálida (2200 K) y la "
+            "derecha fría (6500 K), igual que el color que recibe la lámpara. "
+            "Si lo desactivás, la barra vuelve al color de acento de siempre."
+        )
+        temperature_hint.setObjectName("hintLabel")
+        temperature_hint.setWordWrap(True)
+        temperature_grid.addWidget(temperature_hint, 2, 0, 1, 3)
+
+        root.addWidget(temperature_group)
+
+        # --- Actualizaciones ----------------------------------------------
+        update_group = QGroupBox("Actualizaciones")
+        update_grid = QGridLayout(update_group)
+        update_grid.setContentsMargins(12, 18, 12, 12)
+        update_grid.setHorizontalSpacing(10)
+        update_grid.setVerticalSpacing(8)
+        update_grid.setColumnStretch(1, 1)
+
+        self.update_swatch = QPushButton()
+        self.update_swatch.setObjectName("colorSwatch")
+        self.update_swatch.setFixedSize(64, 22)
+        self.update_swatch.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.update_swatch.setToolTip("Elegir color del ícono de actualización")
+        self.update_hex = QLabel()
+        self.update_hex.setObjectName("settingValue")
+        self._update_swatch(self.update_swatch, self._update_icon_color)
+        update_grid.addWidget(QLabel("Color del ícono:"), 0, 0)
+        update_grid.addWidget(
+            self._color_control(self.update_swatch, self.update_hex), 0, 1, 1, 2
+        )
+
+        (
+            self.update_size_slider,
+            self.update_size_value,
+            update_size_control,
+        ) = self._make_slider_row(
+            UPDATE_ICON_SIZE_MIN,
+            UPDATE_ICON_SIZE_MAX,
+            settings["update"]["size"],
+            step=2,
+        )
+        update_grid.addWidget(QLabel("Tamaño del ícono:"), 1, 0)
+        update_grid.addWidget(update_size_control, 1, 1, 1, 2)
+
+        update_hint = QLabel(
+            "El color y el tamaño se usan cuando no hay una versión nueva. "
+            "Si hay actualización, el ícono gira y pasa al color de acento."
+        )
+        update_hint.setObjectName("hintLabel")
+        update_hint.setWordWrap(True)
+        update_grid.addWidget(update_hint, 2, 0, 1, 3)
+        root.addWidget(update_group)
+
         # --- Botones ------------------------------------------------------
         buttons = QHBoxLayout()
         buttons.setSpacing(8)
@@ -3324,6 +3916,9 @@ class SettingsDialog(AppDialog):
         self.handle_slider.valueChanged.connect(self._refresh_state)
         self.tint_swatch.clicked.connect(self._pick_tint)
         self.accent_swatch.clicked.connect(self._pick_accent)
+        self.update_swatch.clicked.connect(self._pick_update_color)
+        self.update_size_slider.valueChanged.connect(self._refresh_state)
+        self.temp_gradient_check.toggled.connect(self._refresh_state)
         self.reset_button.clicked.connect(self._reset)
         self.cancel_button.clicked.connect(self.reject)
         self.save_button.clicked.connect(self.accept)
@@ -3345,6 +3940,7 @@ class SettingsDialog(AppDialog):
 
         self.tint_hex.setText(self._tint_color.name().upper())
         self.accent_hex.setText(self._accent_color.name().upper())
+        self.update_hex.setText(self._update_icon_color.name().upper())
         for key, label in self.toggle_hex_labels.items():
             label.setText(self._toggle_colors[key].name().upper())
         # Un solo juego de valores para todos los controles: acento, apagado,
@@ -3367,8 +3963,13 @@ class SettingsDialog(AppDialog):
         self.blur_value.setText(str(self.blur_slider.value()))
         self.thickness_value.setText(f"{self.thickness_slider.value()} px")
         self.handle_value.setText(f"{self.handle_slider.value()} px")
+        self.update_size_value.setText(f"{self.update_size_slider.value()} px")
 
         self._update_preview_slider_appearance()
+        self.temp_preview.apply_appearance(
+            self.get_settings(),
+            temperature=self.temp_gradient_check.isChecked(),
+        )
         self._preview_timer.start()
 
     def _emit_preview(self):
@@ -3420,6 +4021,15 @@ class SettingsDialog(AppDialog):
             self._apply_dialog_style()
             self._refresh_state()
 
+    def _pick_update_color(self):
+        color = pick_color(
+            self, self._update_icon_color, "Color del ícono de actualización"
+        )
+        if color.isValid():
+            self._update_icon_color = color
+            self._update_swatch(self.update_swatch, color)
+            self._refresh_state()
+
     def _pick_toggle_color(self, key):
         titles = {
             "off": "Color de apagado (botón y riel del slider)",
@@ -3444,17 +4054,21 @@ class SettingsDialog(AppDialog):
             self.blur_slider,
             self.thickness_slider,
             self.handle_slider,
+            self.update_size_slider,
+            self.temp_gradient_check,
         )
         for widget in widgets:
             widget.blockSignals(True)
 
         self._tint_color = QColor(defaults["glass"]["tint"])
         self._accent_color = QColor(defaults["sliders"]["accent"])
+        self._update_icon_color = QColor(defaults["update"]["color"])
         self._toggle_colors = {
             key: QColor(defaults["toggle"][key]) for key in ("off", "knob")
         }
         self._update_swatch(self.tint_swatch, self._tint_color)
         self._update_swatch(self.accent_swatch, self._accent_color)
+        self._update_swatch(self.update_swatch, self._update_icon_color)
         for key, swatch in self.toggle_swatches.items():
             self._update_swatch(swatch, self._toggle_colors[key])
         self._apply_dialog_style()
@@ -3466,6 +4080,8 @@ class SettingsDialog(AppDialog):
         self.blur_slider.setValue(defaults["glass"]["blur"])
         self.thickness_slider.setValue(defaults["sliders"]["thickness"])
         self.handle_slider.setValue(defaults["sliders"]["handle"])
+        self.update_size_slider.setValue(defaults["update"]["size"])
+        self.temp_gradient_check.setChecked(defaults["temperature"]["gradient"])
 
         for widget in widgets:
             widget.blockSignals(False)
@@ -3495,6 +4111,13 @@ class SettingsDialog(AppDialog):
                     # Se guarda también "on" para que el JSON siga siendo
                     # autoexplicativo, pero siempre igual al acento.
                     "on": self._accent_color.name(),
+                },
+                "update": {
+                    "color": self._update_icon_color.name(),
+                    "size": self.update_size_slider.value(),
+                },
+                "temperature": {
+                    "gradient": self.temp_gradient_check.isChecked(),
                 },
             }
         )
@@ -3545,6 +4168,22 @@ class PopupWindow(QWidget):
         self._glass_mode = "none"
         self._backdrop = None
         self._backdrop_offset = QPoint(0, 0)
+
+        # Actualizaciones: chequeo silencioso al abrir la app por primera vez.
+        self._update_net = QNetworkAccessManager(self)
+        self._update_net.finished.connect(self._on_update_checked)
+        self._update_reply = None
+        self._update_branch = get_update_branch()
+        self._local_commit = get_local_commit()
+        self._remote_commit = None
+        self._update_available = False
+        self._manual_check = False
+        self._update_poll_timer = QTimer(self)
+        self._update_poll_timer.setInterval(250)
+        self._update_poll_timer.timeout.connect(self._poll_update_status)
+        self._update_dialog = None
+        self._update_started = 0.0
+
         self.settings = load_settings()
         ModernToggle.apply_appearance(self.settings)
         self._tint_color = QColor(self.settings["glass"]["tint"])
@@ -3602,6 +4241,8 @@ class PopupWindow(QWidget):
 
         self.setup_ui()
         self.load_content()
+        QTimer.singleShot(1500, self.check_for_updates)
+        QTimer.singleShot(2500, self._check_pending_update_status)
 
     def start_hide_animation(self):
         self.animation.stop()
@@ -3641,6 +4282,7 @@ class PopupWindow(QWidget):
         if (
             previous["sliders"] != self.settings["sliders"]
             or previous["toggle"] != self.settings["toggle"]
+            or previous["temperature"] != self.settings["temperature"]
         ):
             self.apply_slider_appearance()
         # El tinte y la opacidad se repintan en paintEvent: NO hace falta
@@ -3653,6 +4295,11 @@ class PopupWindow(QWidget):
             self.enable_frosted_glass()
         else:
             self.update()
+        # El ícono de actualización usa su propio color y tamaño en reposo.
+        if previous["update"]["color"] != self.settings["update"]["color"]:
+            self.update_button.set_color(self.settings["update"]["color"])
+        if previous["update"]["size"] != self.settings["update"]["size"]:
+            self.update_button.set_size(self.settings["update"]["size"])
         # El menú de la bandeja también sigue el acento elegido.
         if previous["sliders"].get("accent") != self.settings["sliders"].get(
             "accent"
@@ -3688,6 +4335,243 @@ class PopupWindow(QWidget):
             x = popup.center().x() - dialog.width() // 2
         y = min(max(area.top() + 8, popup.top()), area.bottom() - dialog.height() - 8)
         dialog.move(x, y)
+
+    # -- Actualizaciones ----------------------------------------------------
+
+    def check_for_updates(self):
+        """Consulta el último commit del branch instalado sin bloquear la UI."""
+        if self._update_reply is not None:
+            return
+        url = UPDATE_CHECK_URL.format(repo=UPDATE_REPO, branch=self._update_branch)
+        request = QNetworkRequest(QUrl(url))
+        request.setRawHeader(b"User-Agent", b"WINWIZ-UpdateCheck")
+        request.setRawHeader(b"Accept", b"application/vnd.github+json")
+        request.setTransferTimeout(15000)
+        self._update_reply = self._update_net.get(request)
+
+    def _on_update_checked(self, reply):
+        if reply != self._update_reply:
+            reply.deleteLater()
+            return
+        self._update_reply = None
+        try:
+            if reply.error() != QNetworkReply.NetworkError.NoError:
+                _debug(f"No se pudo chequear actualizaciones: {reply.errorString()}")
+                if self._manual_check:
+                    self._show_update_message(
+                        "No se pudo comprobar la versión. Revisá tu conexión.",
+                        timeout=5000,
+                    )
+                return
+            data = json.loads(bytes(reply.readAll()).decode("utf-8"))
+            sha = data.get("sha") if isinstance(data, dict) else None
+            if not isinstance(sha, str) or len(sha) < 7:
+                return
+            self._remote_commit = sha
+            if not self._local_commit:
+                # Instalaciones anteriores no guardaban el commit: la primera
+                # respuesta marca la base para no avisar falsamente.
+                set_update_baseline(sha)
+                self._local_commit = sha
+                if self._manual_check:
+                    self._show_update_message(
+                        "Ya tenés la última versión.", timeout=4000
+                    )
+                return
+            if sha != self._local_commit:
+                self._update_available = True
+                self.update_button.set_state("available")
+                if self._manual_check:
+                    self._show_update_message(
+                        "Hay una versión nueva disponible.", timeout=5000
+                    )
+            else:
+                # El remoto volvió al commit local: deja de avisar y deja de girar.
+                self._update_available = False
+                self.update_button.set_state("idle")
+                if self._manual_check:
+                    self._show_update_message(
+                        "Ya tenés la última versión.", timeout=4000
+                    )
+        except (ValueError, UnicodeDecodeError) as error:
+            _debug(f"Respuesta de actualización inválida: {error}")
+        finally:
+            if self._manual_check:
+                if not self._update_available:
+                    self.update_button.set_state("idle")
+                self._manual_check = False
+            reply.deleteLater()
+
+    def _show_update_message(self, text, timeout=None):
+        """Reutiliza la barra inline para mostrar el estado de la actualización."""
+        self.discovery_status.setText(text)
+        self.discovery_action.hide()
+        self.discovery_bar.show()
+        self.pause_auto_hide()
+        if timeout is not None:
+            self._discovery_status_timer.start(timeout)
+
+    def start_update(self):
+        """Chequea manualmente o aplica la actualización ya detectada."""
+        if self._discovery_running:
+            show_warning(
+                self, "Actualizar WINWIZ", "Terminá la búsqueda antes de actualizar."
+            )
+            return
+        if self._update_reply is not None:
+            return
+        if not self._update_available or not self._remote_commit:
+            self._manual_check = True
+            self.update_button.set_state("busy")
+            self._show_update_message("Buscando actualizaciones…")
+            self.check_for_updates()
+            return
+        message = (
+            "Se descargará e instalará la última versión desde GitHub. "
+            "WINWIZ se actualizará en segundo plano y se volverá a abrir "
+            "solo al terminar.\n\n"
+            f"Versión instalada: {self._local_commit[:7]}\n"
+            f"Versión nueva: {self._remote_commit[:7]}"
+        )
+        if not ask_confirmation(self, "Actualizar WINWIZ", message):
+            return
+        self._run_update()
+
+    def _check_pending_update_status(self):
+        """Informa el resultado de una actualización que terminó en otra sesión."""
+        if self._update_poll_timer.isActive():
+            return
+        status = read_update_status()
+        state = status.get("state")
+        if state not in ("done", "error", "running"):
+            return
+        if state == "done":
+            # La instancia anterior sondea cada 250 ms, mucho antes de este
+            # chequeo de arranque (2,5 s): ya leyó el resultado y se cerró.
+            clear_update_status()
+            return
+        if state == "running" and status.get("message") == str(os.getpid()):
+            # Somos la app que recién lanzó el instalador: él escribió nuestro
+            # PID y todavía falta el `done` que cierra la instancia anterior.
+            return
+        clear_update_status()
+        if state == "running":
+            text = (
+                "La actualización anterior no terminó. Probá de nuevo o "
+                "reinstalá WINWIZ con el comando del README."
+            )
+        else:
+            text = "No se pudo completar la última actualización.\n\n" + (
+                status.get("message") or status.get("step") or "Error desconocido."
+            )
+        show_warning(self, "Actualización de WINWIZ", text)
+
+    def _poll_update_status(self):
+        """Actualiza el diálogo con el paso que informa `install.ps1`."""
+        status = read_update_status()
+        state = status.get("state")
+        if state == "running":
+            if self._update_dialog is not None:
+                self._update_dialog.set_step(status.get("step") or "Trabajando…")
+            if (time.monotonic() - self._update_started) * 1000 > UPDATE_TIMEOUT_MS:
+                self._finish_update(
+                    "error",
+                    "Se agotó el tiempo de espera. Revisá tu conexión y volvé "
+                    "a intentar.",
+                )
+            return
+        if state == "done":
+            self._finish_update("done", status.get("message", ""))
+        elif state == "error":
+            self._finish_update(
+                "error",
+                status.get("message") or status.get("step") or "Error desconocido.",
+            )
+
+    def _finish_update(self, state, message=""):
+        """Cierra el progreso y deja la app en un estado coherente."""
+        self._update_poll_timer.stop()
+        dialog = self._update_dialog
+        self._update_dialog = None
+        if dialog is not None:
+            dialog.close()
+            dialog.deleteLater()
+        clear_update_status()
+        self.resume_auto_hide()
+        if state == "done":
+            QTimer.singleShot(300, QApplication.instance().quit)
+            return
+        self.update_button.set_state("available")
+        show_warning(
+            self, "No se pudo actualizar WINWIZ", message or "Error desconocido."
+        )
+
+    def _run_update(self):
+        """Lanza el instalador mostrando progreso; la app cierra al confirmarse."""
+        info = _install_info()
+        install_dir = info.get("install_dir") or os.path.join(
+            os.environ.get("LOCALAPPDATA", os.path.expanduser("~")),
+            "Programs",
+            "WINWIZ",
+        )
+        update_branch = self._update_branch or UPDATE_INSTALLER_PREFERRED_BRANCH
+        args = ["-FromUpdate", "-Branch", update_branch]
+        startup = os.path.join(
+            os.environ.get("APPDATA", ""),
+            "Microsoft",
+            "Windows",
+            "Start Menu",
+            "Programs",
+            "Startup",
+            "WINWIZ.lnk",
+        )
+        if os.path.exists(startup):
+            args.append("-StartWithWindows")
+        installer_branches = [UPDATE_INSTALLER_PREFERRED_BRANCH]
+        if update_branch not in installer_branches:
+            installer_branches.append(update_branch)
+        urls = [
+            UPDATE_INSTALLER_URL.format(repo=UPDATE_REPO, branch=branch)
+            for branch in installer_branches
+        ]
+
+        script = build_update_command(urls, args, UPDATE_STATUS_FILE)
+        env = os.environ.copy()
+        env["WINWIZ_UPDATE_STATUS"] = UPDATE_STATUS_FILE
+        env["WINWIZ_INSTALL_DIR"] = install_dir
+
+        write_update_status("running", "Descargando el instalador…")
+        self.update_button.set_state("busy")
+        self._update_started = time.monotonic()
+        self._update_dialog = UpdateProgressDialog(self, accent=current_accent(self))
+        self._update_dialog.set_step("Descargando el instalador…")
+        self._update_dialog.show()
+        self.pause_auto_hide()
+        self._update_poll_timer.start()
+        self.wiz_manager.flush()
+        try:
+            flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(
+                subprocess, "CREATE_NEW_PROCESS_GROUP", 0
+            )
+            subprocess.Popen(
+                [
+                    "powershell.exe",
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-Command",
+                    script,
+                ],
+                creationflags=flags,
+                close_fds=True,
+                env=env,
+            )
+        except OSError as error:
+            _debug(f"No se pudo lanzar el instalador: {error}")
+            self._finish_update(
+                "error",
+                "No se pudo iniciar el instalador. Probá reinstalar manualmente.",
+            )
 
     def enable_frosted_glass(self):
         """Elige el método de blur según los ajustes y arranca actualizaciones."""
@@ -3914,6 +4798,13 @@ class PopupWindow(QWidget):
         btn_row.addWidget(self.discover_button)
         btn_row.addWidget(group_button)
 
+        self.update_button = UpdateIconButton(self)
+        self.update_button.setObjectName("updateButton")
+        self.update_button.set_color(self.settings["update"]["color"])
+        self.update_button.set_size(self.settings["update"]["size"])
+        self.update_button.clicked.connect(self.start_update)
+        btn_row.addWidget(self.update_button)
+
         self.settings_button = HoverButton("⚙", radius=6)
         self.settings_button.setObjectName("settingsButton")
         self.settings_button.setFixedSize(28, 28)
@@ -4088,8 +4979,14 @@ class PopupWindow(QWidget):
         Así la vista previa de los ajustes solo actualiza los sliders en lugar
         de repasar todo el árbol de controles del popup."""
         for slider in self.findChildren(ImprovedSlider):
+            name = slider.objectName()
             slider.apply_appearance(
-                self.settings, gradient=slider.objectName() == "colorSlider"
+                self.settings,
+                gradient=name == "colorSlider",
+                temperature=(
+                    name == "tempSlider"
+                    and self.settings["temperature"]["gradient"]
+                ),
             )
 
     def load_content(self):
@@ -4527,5 +5424,19 @@ class TrayAppQt:
 
 
 if __name__ == "__main__":
+    # Instancia única: si WINWIZ ya corre, este arranque solo le pide que
+    # muestre su ventana y termina sin crear otra instancia.
+    server = _acquire_instance_lock()
+    if server is None:
+        _notify_running_instance()
+        sys.exit(0)
     app = TrayAppQt()
+
+    def _on_duplicate_launch():
+        connection = server.nextPendingConnection()
+        if connection is not None:
+            connection.deleteLater()
+        app.show_window()
+
+    server.newConnection.connect(_on_duplicate_launch)
     sys.exit(app.run())

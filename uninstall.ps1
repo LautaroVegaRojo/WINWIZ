@@ -7,10 +7,10 @@
     la aplicacion. Por defecto conserva las lamparas y los ajustes guardados.
 
     Desinstalacion desde PowerShell:
-        irm https://raw.githubusercontent.com/LautaroVegaRojo/WINWIZ/feature/frosted-glass/uninstall.ps1 | iex
+        irm https://raw.githubusercontent.com/LautaroVegaRojo/WINWIZ/main/uninstall.ps1 | iex
 
     Para borrar tambien los datos del usuario:
-        & ([scriptblock]::Create((irm https://raw.githubusercontent.com/LautaroVegaRojo/WINWIZ/feature/frosted-glass/uninstall.ps1))) -RemoveData
+        & ([scriptblock]::Create((irm https://raw.githubusercontent.com/LautaroVegaRojo/WINWIZ/main/uninstall.ps1))) -RemoveData
 #>
 param(
     [switch]$RemoveData,

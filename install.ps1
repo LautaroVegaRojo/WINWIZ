@@ -8,13 +8,13 @@
     administrador: todo queda en el perfil del usuario.
 
     Instalacion (pegar en PowerShell):
-        irm https://raw.githubusercontent.com/LautaroVegaRojo/WINWIZ/feature/frosted-glass/install.ps1 | iex
+        irm https://raw.githubusercontent.com/LautaroVegaRojo/WINWIZ/main/install.ps1 | iex
 
     Desinstalacion:
-        irm https://raw.githubusercontent.com/LautaroVegaRojo/WINWIZ/feature/frosted-glass/uninstall.ps1 | iex
+        irm https://raw.githubusercontent.com/LautaroVegaRojo/WINWIZ/main/uninstall.ps1 | iex
 #>
 param(
-    [string]$Branch = "feature/frosted-glass",
+    [string]$Branch = "main",
     [string]$InstallDir = "$env:LOCALAPPDATA\Programs\WINWIZ",
     [switch]$NoStartMenuShortcut,
     [switch]$NoDesktopShortcut,
@@ -22,7 +22,8 @@ param(
     [switch]$NoLaunch,
     [switch]$NoRegistry,
     [switch]$DryRun,
-    [switch]$Quiet
+    [switch]$Quiet,
+    [switch]$FromUpdate
 )
 
 $ErrorActionPreference = "Stop"
@@ -34,6 +35,38 @@ try {
 $Repo = "LautaroVegaRojo/WINWIZ"
 $AppTitle = "WiZ Control"
 $DataDir = Join-Path $env:LOCALAPPDATA "WizLampControl"
+$UpdateStatusPath = $env:WINWIZ_UPDATE_STATUS
+
+function Write-UpdateStatus([string]$State, [string]$Step, [string]$Message = "") {
+    if (-not $FromUpdate -or -not $UpdateStatusPath) { return }
+    $payload = [ordered]@{
+        state = $State
+        step = $Step
+        message = $Message
+        updated = (Get-Date -Format o)
+    }
+    try {
+        $json = $payload | ConvertTo-Json -Compress
+        [IO.File]::WriteAllText(
+            $UpdateStatusPath, $json,
+            (New-Object System.Text.UTF8Encoding($false))
+        )
+    } catch { }
+}
+
+function Get-CommitSha([string]$BranchName) {
+    try {
+        $uri = "https://api.github.com/repos/$Repo/commits/$BranchName"
+        $response = Invoke-RestMethod -Uri $uri -TimeoutSec 10 -Headers @{
+            "User-Agent" = "WINWIZ-Installer"
+            "Accept" = "application/vnd.github+json"
+        }
+        if ($response -and $response.sha) { return [string]$response.sha }
+    } catch {
+        Write-Step "No se pudo leer el ultimo commit; la app no podra avisar actualizaciones."
+    }
+    return ""
+}
 
 # Permite configurar el instalador tambien desde el comando de una linea.
 if (-not $PSBoundParameters.ContainsKey("Branch") -and $env:WINWIZ_BRANCH) {
@@ -192,18 +225,24 @@ function Install-Winwiz {
         return
     }
 
+    Write-UpdateStatus "running" "Preparando la actualizacion..."
+
     # -- Comprobar que la app no este abierta (reinstalacion) --------------
-    $running = $null
-    try {
-        $running = Get-CimInstance Win32_Process `
-            -Filter "Name = 'pythonw.exe' OR Name = 'python.exe'" -ErrorAction Stop |
-            Where-Object {
-                $_.CommandLine -and
-                $_.CommandLine.ToLowerInvariant().Contains($InstallDir.ToLowerInvariant())
-            }
-    } catch { $running = $null }
-    if ($running) {
-        throw "WINWIZ esta abierto. Cerralo desde el icono de la bandeja y volve a ejecutar el instalador."
+    # Durante una actualización la app sigue abierta mostrando el progreso:
+    # el chequeo solo aplica a instalaciones manuales.
+    if (-not $FromUpdate) {
+        $running = $null
+        try {
+            $running = Get-CimInstance Win32_Process `
+                -Filter "Name = 'pythonw.exe' OR Name = 'python.exe'" -ErrorAction Stop |
+                Where-Object {
+                    $_.CommandLine -and
+                    $_.CommandLine.ToLowerInvariant().Contains($InstallDir.ToLowerInvariant())
+                }
+        } catch { $running = $null }
+        if ($running) {
+            throw "WINWIZ esta abierto. Cerralo desde el icono de la bandeja y volve a ejecutar el instalador."
+        }
     }
 
     # -- Carpeta de instalacion --------------------------------------------
@@ -225,6 +264,7 @@ function Install-Winwiz {
         $zipUrl = "https://github.com/$Repo/archive/refs/heads/$Branch.zip"
         $zipPath = Join-Path $tempRoot "winwiz.zip"
         Write-Step "Descargando WINWIZ ($Branch)..."
+        Write-UpdateStatus "running" "Descargando WINWIZ ($Branch)..."
         Invoke-WebRequest -Uri $zipUrl -OutFile $zipPath -UseBasicParsing
 
         $extractDir = Join-Path $tempRoot "src"
@@ -243,6 +283,7 @@ function Install-Winwiz {
             }
         }
         Write-Ok "Archivos descargados."
+        Write-UpdateStatus "running" "Preparando Python y dependencias..."
     } finally {
         Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue
     }
@@ -282,6 +323,7 @@ function Install-Winwiz {
         throw "No se pudo instalar PyQt6. Revisa la conexion a internet e intenta de nuevo."
     }
     Write-Ok "Dependencias listas."
+    Write-UpdateStatus "running" "Creando accesos directos..."
 
     # -- Lanzador de consola (para diagnostico) ----------------------------
     $mainPy = Join-Path $InstallDir "main.py"
@@ -359,11 +401,19 @@ cd /d "%~dp0"
         New-ItemProperty -Path $uninstallKey -Name NoRepair -PropertyType DWord -Value 1 -Force | Out-Null
     }
 
-    @(
+    $commitSha = if ($DryRun) { "" } else { Get-CommitSha -BranchName $Branch }
+    $installInfo = @(
         "branch=$Branch",
+        "commit=$commitSha",
         "installed=$(Get-Date -Format o)",
         "install_dir=$InstallDir"
-    ) | Set-Content -LiteralPath (Join-Path $InstallDir "install-info.txt") -Encoding UTF8
+    ) -join "`n"
+    # UTF8 sin BOM: Python lee el archivo con utf-8 y un BOM romperia "branch".
+    [System.IO.File]::WriteAllText(
+        (Join-Path $InstallDir "install-info.txt"),
+        $installInfo + "`n",
+        (New-Object System.Text.UTF8Encoding($false))
+    )
 
     # -- Listo ---------------------------------------------------------------
     if (-not $Quiet) {
@@ -388,8 +438,47 @@ cd /d "%~dp0"
     }
 
     if (-not $NoLaunch -and -not $Quiet) {
-        Start-Process -FilePath $venvPythonw -ArgumentList "`"$mainPy`"" -WorkingDirectory $InstallDir
+        Write-UpdateStatus "running" "Abriendo WINWIZ..."
+        # Una actualización deja la versión vieja abierta mostrando progreso.
+        # Antes de abrir la nueva hay que cerrarla: la app exige instancia
+        # única y, si la vieja sigue viva, la nueva solo mostraría su ventana.
+        if ($FromUpdate) {
+            try {
+                $processFilter = "Name = 'pythonw.exe' OR Name = 'python.exe'"
+                $stale = @(Get-CimInstance Win32_Process -Filter $processFilter -ErrorAction Stop |
+                    Where-Object {
+                        $_.CommandLine -and
+                        $_.CommandLine.ToLowerInvariant().Contains($InstallDir.ToLowerInvariant())
+                    })
+                foreach ($proc in $stale) {
+                    Stop-Process -Id $proc.ProcessId -Force -ErrorAction SilentlyContinue
+                }
+                # Espera a que muera del todo: recién ahí libera la instancia única.
+                $deadline = (Get-Date).AddSeconds(5)
+                while ($stale.Count -gt 0 -and (Get-Date) -lt $deadline) {
+                    Start-Sleep -Milliseconds 250
+                    $stale = @(Get-CimInstance Win32_Process -Filter $processFilter -ErrorAction Stop |
+                        Where-Object {
+                            $_.CommandLine -and
+                            $_.CommandLine.ToLowerInvariant().Contains($InstallDir.ToLowerInvariant())
+                        })
+                }
+            } catch { }
+        }
+        try {
+            $launched = Start-Process -FilePath $venvPythonw `
+                -ArgumentList "`"$mainPy`"" -WorkingDirectory $InstallDir `
+                -PassThru -ErrorAction Stop
+            # La app nueva reconoce su propio PID para no confundir este
+            # estado con una actualización interrumpida.
+            if ($launched) {
+                Write-UpdateStatus "running" "Abriendo WINWIZ..." ([string]$launched.Id)
+            }
+        } catch {
+            throw "Se instalo la version nueva pero no se pudo abrir WINWIZ: $($_.Exception.Message)"
+        }
     }
+    Write-UpdateStatus "done" "WINWIZ se actualizo y se esta abriendo..."
 }
 
 try {
@@ -399,4 +488,6 @@ try {
     Write-Host "  No se pudo instalar WINWIZ." -ForegroundColor Red
     Write-Host "  $($_.Exception.Message)" -ForegroundColor Red
     Write-Host ""
+    Write-UpdateStatus "error" "No se pudo completar la actualizacion" $_.Exception.Message
+    if ($FromUpdate) { exit 1 }
 }
